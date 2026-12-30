@@ -1,0 +1,16 @@
+# What your signup code should decide, one rule on a line:  field  rule  decision
+#
+# The field is a name of your own. The rule is an action of ours (send, send_with_caution, remove, retry_later), for all
+# its reasons, or one reason (such as mailbox_full), which wins over its action. The decision is the word your command prints.
+
+email             send               allow
+email             send_with_caution  allow
+email             remove             block
+email             retry_later        allow
+email             mailbox_full       allow
+
+newsletter_email  send               allow
+newsletter_email  send_with_caution  block
+newsletter_email  remove             block
+newsletter_email  retry_later        allow
+newsletter_email  mailbox_full       allow

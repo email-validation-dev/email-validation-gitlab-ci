@@ -1,0 +1,26 @@
+# It tests both components at this commit
+# and, for a version tag, makes the release that puts them into the CI/CD Catalog. It needs no key and costs nothing.
+stages: [test, release]
+
+include:
+  - component: $CI_SERVER_FQDN/$CI_PROJECT_PATH/fixture-check@$CI_COMMIT_SHA
+    inputs:
+      files: tests/users.csv
+  - component: $CI_SERVER_FQDN/$CI_PROJECT_PATH/signup-test@$CI_COMMIT_SHA
+    inputs:
+      rules-file: tests/rules.txt
+      command: |
+        awk -F '\t' '{ print $1 "\t" $2 "\t" ($2 ~ /^spamtrap@/ ? "block" : "allow") }'
+
+email-signup-test:
+  image: alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+
+create-release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/cli:v1.139.0@sha256:2974cfd6ab8208ed025bb63afba131750a286b0a02fb112f4bad0e4be25556ac
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+$/
+  script: echo "Release $CI_COMMIT_TAG"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    description: See CHANGELOG.md.

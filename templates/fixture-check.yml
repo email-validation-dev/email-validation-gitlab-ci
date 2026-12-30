@@ -1,0 +1,915 @@
+# email-validation.org for GitLab CI/CD, version 1.0.4 (MIT). Guide: https://email-validation.org/docs/guides/gitlab-ci/
+#
+# Checks the email addresses in your fixtures and seed files. Addresses on test and reserved domains (example.com) are fine
+# and are never sent. For real ones it says what a check can cost, and sends them only when max-credits covers it.
+# It needs the CI/CD variable EV_API_KEY for that. No email is sent.
+spec:
+  inputs:
+    files:
+      description: The files to check, as paths or patterns with commas between them, for example db/seeds/*.csv
+    column:
+      default: ''
+      description: The CSV columns with addresses, by header name or number, with commas between them. Empty finds them by their header.
+    max-credits:
+      type: number
+      default: 0
+      description: The most one run may cost. With 0 it only counts and sends nothing.
+    region:
+      default: us
+      options: [us, eu]
+      description: Where addresses are checked and lists are kept.
+    fail-on:
+      default: invalid,disposable
+      regex: ^(invalid|disposable|catch_all)(,(invalid|disposable|catch_all))*$
+      description: The statuses that fail an address, with commas between them.
+    stop-on-remove:
+      type: boolean
+      default: false
+      description: Also fail an address whose action is remove, whatever its status. Known spam traps are valid with the action remove.
+    stage:
+      default: test
+      description: The stage of the job.
+    job-name:
+      default: email-fixture-check
+      regex: ^[A-Za-z0-9][A-Za-z0-9_-]*$
+      description: The name of the job.
+    image:
+      default: node:24-alpine
+      description: An image with Node.js 24 or later.
+---
+"$[[ inputs.job-name ]]":
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  # one at a time, so that two pipelines never pay for the same new address
+  resource_group: email-validation-$[[ inputs.job-name ]]
+  before_script: []
+  after_script: []
+  variables:
+    EV_FILES: $[[ inputs.files ]]
+    EV_COLUMN: $[[ inputs.column ]]
+  # the answers of earlier runs (hashes, never an address), so that an address is not checked and paid again
+  cache:
+    key: email-validation-$[[ inputs.job-name ]]
+    paths: [.email-validation/answers.json]
+    when: always
+    unprotect: true
+  script:
+    - cd "$CI_PROJECT_DIR"
+    - mkdir -p .email-validation
+    - |
+      cat > .email-validation/fixture-check.mjs <<'EV_SCRIPT_END'
+      // Checks the email addresses in a project's fixtures and seed files. In this order, so that nothing is paid by surprise:
+      //   1. find the addresses; a cell that holds none fails, and one on a test or reserved domain is fine and stays here
+      //   2. take the answers of earlier runs (.email-validation/answers.json, the job's cache), and finish a list that an
+      //      earlier run started
+      //   3. say what the rest can cost, and stop there unless max-credits covers it
+      //   4. check the rest as one list. Its Idempotency-Key comes from its addresses, so a repeated run finds the same list
+      // The log, the reports and the cache hold places, statuses, ids and hashes: never an address, never the key.
+      import { hash } from 'node:crypto';
+      import { globSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+      import path from 'node:path';
+      import process from 'node:process';
+      import { setTimeout as delay } from 'node:timers/promises';
+
+      // What an address is, by the rules our API reads a list with.
+      const ANGLE = /<([^<>\s]+@[^<>\s]+)>\s*$/;
+      const MAX_CELL = 1024;
+      /** Controls, spaces of every kind, zero-width and direction marks. */
+      const BAD_CHARS =
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point
+        /[\u0000-\u0020\u007f-\u00a0\u00ad\u1680\u180e\u2000-\u200f\u2028-\u202f\u205f-\u2064\u2066-\u206f\u3000\ufeff\ufff9-\ufffb]/u;
+      const BAD_DOMAIN_CHARS = /[!"#$%&'()*+,/:;<=>?@[\\\]^_`{|}~]/;
+      const LOCAL = /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/;
+      const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
+
+      /** @param {string} domain */
+      function plausible(domain) {
+        if (BAD_DOMAIN_CHARS.test(domain)) return false;
+        const labels = domain.split('.');
+        if (labels.length < 2) return false;
+        for (const l of labels) {
+          if (l.length === 0 || l.length > 63 || l.startsWith('-') || l.endsWith('-')) return false;
+        }
+        return !/^\d+$/.test(/** @type {string} */ (labels.at(-1)));
+      }
+
+      /** @type {Map<string, string | null>} the domains seen last (most lists hold a few domains many times) */
+      const domains = new Map();
+
+      /**
+       * @param {string} domain
+       * @returns {string | null}
+       */
+      function asciiDomain(domain) {
+        const known = domains.get(domain);
+        if (known !== undefined) return known;
+        /** @type {string | null} */
+        let host = null;
+        if (domain.length <= 253 && plausible(domain)) {
+          try {
+            host = new URL(`http://${domain}/`).hostname.replace(/\.$/, '');
+          } catch {
+            host = null;
+          }
+          if (host !== null && (host.length > 253 || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host) || !plausible(host))) {
+            host = null;
+          }
+        }
+        if (domains.size >= 50_000) domains.clear();
+        domains.set(domain, host);
+        return host;
+      }
+
+      /**
+       * The address a cell holds, as the API writes it; null when it holds none.
+       * @param {string} cell
+       * @returns {string | null}
+       */
+      function addressOf(cell) {
+        let v = cell.trim();
+        if (v.length > MAX_CELL) return null;
+        if (v.length > 7 && v.slice(0, 7).toLowerCase() === 'mailto:') v = v.slice(7).trim();
+        if (v.endsWith('>')) v = ANGLE.exec(v)?.[1] ?? v;
+        v = v.normalize('NFC').trim();
+        if (v.length === 0 || v.length > 254 || BAD_CHARS.test(v)) return null;
+        const at = v.lastIndexOf('@');
+        const local = v.slice(0, at);
+        if (at < 1 || at > 64 || !LOCAL.test(local)) return null;
+        const typed = v.slice(at + 1);
+        const domain = asciiDomain(typed);
+        if (domain === null) return null;
+        // the length counts for the domain as typed and as written
+        if (at + 1 + Math.max(PRINTABLE_ASCII.test(typed) ? typed.length : 0, domain.length) > 254) return null;
+        return `${local.toLowerCase()}@${domain}`;
+      }
+
+      const VERSION = '1.0.4';
+      const ORIGINS = { us: 'https://api.email-validation.org', eu: 'https://api-eu.email-validation.org' };
+      const STATUSES = ['valid', 'invalid', 'catch_all', 'unknown', 'disposable'];
+      const ACTIONS = ['send', 'send_with_caution', 'remove', 'retry_later'];
+      const SANDBOX = 'sandbox.email-validation.org';
+      /** No mailbox on these, or under them, can receive mail (they are kept for tests, examples and private networks). */
+      const RESERVED = 'example example.com example.net example.org test invalid localhost local onion alt internal arpa';
+      /** Our API's error codes; another one is not printed. */
+      const CODES =
+        'invalid_request unauthorized insufficient_credits forbidden forbidden_origin not_found conflict length_required ' +
+        'payload_too_large rate_limited abuse_throttled key_daily_cap internal_error service_unavailable upstream_capacity';
+      const ENDED = ['failed', 'cancelled', 'expired'];
+      const DIR = '.email-validation';
+      const ANSWERS = `${DIR}/answers.json`;
+      const MAX_FILE_BYTES = 20_000_000;
+      const MAX_PLACES = 20_000;
+      const MAX_LOG_LINES = 50;
+      const KEEP_UNSEEN_DAYS = 90;
+      const TRIES = 6;
+      const CALL_MS = 60_000;
+      /** Shorter than GitLab's usual limit of 60 minutes for a job, so that the run ends by itself and its cache is saved. */
+      const MAX_WAIT_MS = 45 * 60_000;
+      const DAY_MS = 86_400_000;
+
+      /** Ends the run with one sentence. */
+      class Stop extends Error {}
+
+      class ApiError extends Error {
+        /** @param {number} status @param {string} code @param {number | null} retryAfter seconds @param {string} request */
+        constructor(status, code, retryAfter = null, request = '') {
+          super(`${code}${status ? ` (HTTP ${status})` : ''}${request}`);
+          this.status = status;
+          this.code = code;
+          this.retryAfter = retryAfter;
+        }
+      }
+
+      /** @typedef {{ status: string, reason: string, action: string | null, at: string, seen: string }} Answer */
+      /**
+       * A list that was made and not read yet. `quoted`: the hashes of its addresses that start like one our results escape.
+       * @typedef {{ region: string, list: string, id: string, quoted: string[] }} Pending
+       */
+      /** @typedef {{ file: string, name: string, address: string | null, line: number, column: string }} Place */
+      /** @typedef {{ id: string, status: string, unique_emails: number | null, credits_charged: number, error_code: string | null, finished_at: string | null, total_rows: number | null }} Job */
+
+      /** One line of the log: a file's or a column's name cannot begin another one, nor move the cursor or fold the log. */
+      const say = (/** @type {string} */ text) =>
+        void process.stdout.write(`${text.replace(/(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ')}\n`);
+      const count = (/** @type {number} */ n, one = '', many = `${one}s`) =>
+        `${n.toLocaleString('en-US')}${one ? ` ${n === 1 ? one : many}` : ''}`;
+      const names = (/** @type {string} */ text) =>
+        text
+          .split(/[,\n](?![^{]*\})/) // not at a comma inside {a,b}
+          .map((t) => t.trim())
+          .filter(Boolean);
+      const sha256 = (/** @type {string} */ text) => hash('sha256', text);
+      const started = Date.now();
+      const today = new Date().toISOString().slice(0, 10);
+
+      // ---------------------------------------------------------------- addresses
+
+      /** @param {string} address */
+      function neverSent(address) {
+        let domain = address.slice(address.lastIndexOf('@') + 1);
+        if (domain === SANDBOX) return true;
+        for (;;) {
+          if (RESERVED.split(' ').includes(domain)) return true;
+          const dot = domain.indexOf('.');
+          if (dot === -1) return false;
+          domain = domain.slice(dot + 1);
+        }
+      }
+
+      /** The address in a cell or line. `name@localhost` has no dot, but it is a test address like the other reserved ones. */
+      const addressIn = (/** @type {string} */ text) =>
+        addressOf(text) ?? (/^[^\s@<>]+@localhost$/i.test(text.trim()) ? text.trim().toLowerCase() : null);
+
+      // ---------------------------------------------------------------- files
+
+      /**
+       * A CSV's rows with the line each one starts on.
+       * @param {string} text
+       * @param {string} delimiter
+       */
+      function readCsv(text, delimiter) {
+        /** @type {{ line: number, cells: string[] }[]} */
+        const rows = [];
+        /** @type {string[]} */
+        let cells = [];
+        let cell = '';
+        let quoted = false;
+        let line = 1;
+        let start = 1;
+        const endRow = () => {
+          if (cells.length > 0 || cell !== '') rows.push({ line: start, cells: [...cells, cell] });
+          cells = [];
+          cell = '';
+        };
+        for (let i = 0; i < text.length; i++) {
+          const c = text[i];
+          if (quoted) {
+            if (c === '\n') line++;
+            if (c !== '"') cell += c;
+            else if (text[i + 1] === '"') {
+              cell += c;
+              i++;
+            } else quoted = false;
+          } else if (c === '"' && cell === '') quoted = true;
+          else if (c === delimiter) {
+            cells.push(cell);
+            cell = '';
+          } else if (c === '\n') {
+            endRow();
+            start = ++line;
+          } else cell += c;
+        }
+        if (quoted) throw new Stop(`the quote that opens in the row of line ${start} is never closed`);
+        endRow();
+        return rows;
+      }
+
+      /** The delimiter that is there most often in the first line. */
+      function delimiterOf(/** @type {string} */ text) {
+        const first = /^.*\S.*$/m.exec(text)?.[0] ?? '';
+        const times = (/** @type {string} */ d) => first.split(d).length;
+        return [',', ';', '\t', '|'].reduce((best, d) => (times(d) > times(best) ? d : best));
+      }
+
+      /** Headers such as email, E-mail, billing_email, workEmail and "Email address"; not email_verified. */
+      const EMAIL_HEADER = /e[-_ ]?mail([-_ .]?address)?$/i;
+
+      /**
+       * @param {string} text
+       * @param {string[]} wanted header names or numbers
+       * @param {string} delimiter
+       */
+      function csvPlaces(text, wanted, delimiter) {
+        const rows = readCsv(text, delimiter);
+        const first = rows[0]?.cells.map((c) => c.trim()) ?? [];
+        const hasHeader = !first.some((c) => addressIn(c) !== null);
+        /** @type {number[]} */
+        let columns;
+        if (wanted.length > 0) {
+          columns = wanted.map((w) => {
+            const at = hasHeader ? first.findIndex((h) => h.toLowerCase() === w.toLowerCase()) : -1;
+            if (at !== -1) return at;
+            if (/^[1-9]\d{0,3}$/.test(w) && Number(w) <= first.length) return Number(w) - 1;
+            throw new Stop(`it has no column "${w}"`);
+          });
+        } else {
+          columns = [...first.keys()].filter((i) =>
+            hasHeader ? EMAIL_HEADER.test(first[i] ?? '') : addressIn(first[i] ?? '') !== null,
+          );
+          if (columns.length === 0) throw new Stop('no header in it names an email column: set the input column');
+        }
+        return rows.slice(hasHeader ? 1 : 0).flatMap(({ line, cells }) =>
+          columns.flatMap((i) => {
+            const cell = cells[i]?.trim() ?? '';
+            if (cell === '') return []; // no address is not a wrong address
+            return [{ line, column: (hasHeader && first[i]) || `column ${i + 1}`, address: addressIn(cell) }];
+          }),
+        );
+      }
+
+      /** One address on a line; empty lines and lines that start with # are left out. */
+      const linePlaces = (/** @type {string} */ text) =>
+        text.split('\n').flatMap((line, i) => {
+          const t = line.trim();
+          return t === '' || t.startsWith('#') ? [] : [{ line: i + 1, column: '', address: addressIn(t) }];
+        });
+
+      /**
+       * Every address in a text such as JSON, YAML or SQL. What only looks like one (a login in a URL) is left out. A match
+       * starts only where a word does: tried at each character, a long value without an @ would take many minutes.
+       */
+      const textPlaces = (/** @type {string} */ text) =>
+        text.split('\n').flatMap((line, i) =>
+          [...line.matchAll(/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/gu)].flatMap((m) => {
+            const before = line.slice(0, m.index);
+            const inUrl = /:\/\/[^\s"'<>]*$/.test(before);
+            const gitRemote = /^:[^\s"']/.test(line.slice(m.index + m[0].length));
+            const address = inUrl || gitRemote ? null : addressOf(m[0]);
+            return address === null ? [] : [{ line: i + 1, column: '', address }];
+          }),
+        );
+
+      /**
+       * @param {string[]} patterns
+       * @param {string[]} columns
+       * @returns {Place[]}
+       */
+      function findPlaces(patterns, columns) {
+        if (patterns.length === 0) throw new Stop('Set the input files: the files to check.');
+        const root = realpathSync('.');
+        /** @type {Set<string>} */
+        const files = new Set();
+        for (const pattern of patterns) {
+          if (path.isAbsolute(pattern) || pattern.split(/[\\/]/).includes('..')) {
+            throw new Stop(`${pattern}: only files of this project can be checked.`);
+          }
+          const found = globSync(pattern)
+            .map((f) => f.split(path.sep).join('/').replace(/^\.\//, ''))
+            .filter((f) => !/(^|\/)(node_modules|\.git|\.email-validation)\//.test(`${f}/`) && statSync(f).isFile());
+          if (found.length === 0) throw new Stop(`${pattern}: no such file.`);
+          for (const f of found.sort()) {
+            if (path.relative(root, realpathSync(f)).startsWith('..')) throw new Stop(`${f}: links out of this project.`);
+            files.add(f);
+          }
+        }
+        /** @type {Place[]} */
+        const places = [];
+        for (const file of files) {
+          try {
+            if (statSync(file).size > MAX_FILE_BYTES) throw new Stop(`it is larger than ${count(MAX_FILE_BYTES)} bytes`);
+            let text;
+            try {
+              text = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(file)).replace(/\r\n?/g, '\n');
+            } catch {
+              throw new Stop('it is not UTF-8 text');
+            }
+            const type = path.extname(file).toLowerCase();
+            const found =
+              type === '.csv' || type === '.tsv'
+                ? csvPlaces(text, columns, type === '.tsv' ? '\t' : delimiterOf(text))
+                : type === '.txt'
+                  ? linePlaces(text)
+                  : textPlaces(text);
+            const times = new Map();
+            for (const p of found) {
+              const at = `line ${p.line}${p.column ? `, ${p.column}` : ''}`;
+              const n = (times.get(at) ?? 0) + 1; // GitLab leaves out a second test of the same name
+              times.set(at, n);
+              places.push({ ...p, file, name: n === 1 ? at : `${at}, address ${n}` });
+            }
+          } catch (e) {
+            if (e instanceof Stop) throw new Stop(`${file}: ${e.message}.`);
+            throw e;
+          }
+        }
+        if (places.length > MAX_PLACES) {
+          throw new Stop(
+            `${count(places.length)} addresses are more than the ${count(MAX_PLACES)} one job checks. Use a bulk list.`,
+          );
+        }
+        return places;
+      }
+
+      // ---------------------------------------------------------------- what earlier runs found out
+
+      /** @type {Map<string, Answer>} by the SHA-256 of the address */
+      const answers = new Map();
+      /** @type {Pending | null} */
+      let pending = null;
+
+      function load() {
+        try {
+          const saved = JSON.parse(readFileSync(ANSWERS, 'utf8'));
+          const oldest = new Date(Date.now() - KEEP_UNSEEN_DAYS * DAY_MS).toISOString().slice(0, 10);
+          for (const [id, a] of Object.entries(saved.answers ?? {})) {
+            const ok =
+              /^[0-9a-f]{64}$/.test(id) &&
+              STATUSES.includes(a?.status) &&
+              /^[a-z_]{1,40}$/.test(a.reason) &&
+              (a.action === null || ACTIONS.includes(a.action)) &&
+              /^[0-9T:.-]{19,29}Z$/.test(a.at) &&
+              /^\d{4}-\d\d-\d\d$/.test(a.seen);
+            if (ok && a.seen >= oldest) answers.set(id, a);
+          }
+          const p = saved.pending;
+          const hashes = [p?.list, ...(p?.quoted ?? [])];
+          if (p && Object.hasOwn(ORIGINS, p.region) && isListId(p.id) && hashes.every((h) => /^[0-9a-f]{64}$/.test(h))) {
+            pending = { region: p.region, id: p.id, list: p.list, quoted: hashes.slice(1) };
+          }
+        } catch {
+          // no cache yet, or not ours: the answers are asked again, within max-credits
+        }
+      }
+
+      /**
+       * A full mailbox can take mail again tomorrow, and a catch-all answer can change: 24 hours after the check they count no
+       * more, as in our API.
+       * @param {Answer} a
+       */
+      const isOld = (a) =>
+        (a.status === 'catch_all' || a.reason === 'mailbox_full') && !(started - Date.parse(a.at) < DAY_MS);
+
+      function save() {
+        writeFileSync(`${ANSWERS}.part`, JSON.stringify({ pending, answers: Object.fromEntries(answers) }));
+        renameSync(`${ANSWERS}.part`, ANSWERS);
+      }
+
+      const isListId = (/** @type {unknown} */ id) => typeof id === 'string' && /^job_[0-9A-Za-z]{22}$/.test(id);
+
+      // ---------------------------------------------------------------- our API
+
+      const deadline = Date.now() + MAX_WAIT_MS;
+
+      /** @param {number} seconds */
+      async function pause(seconds) {
+        if (Date.now() + seconds * 1000 > deadline) {
+          throw new Stop('The list is not finished yet. Run the job again later: it goes on with the same list.');
+        }
+        await delay(seconds * 1000);
+      }
+
+      /**
+       * Every request here may be sent again: a list has an Idempotency-Key, and a start is charged once.
+       * @param {string} region
+       * @param {string} method
+       * @param {string} target
+       * @param {{ body?: string, key?: string, accept?: string }} [options]
+       * @returns {Promise<string>}
+       */
+      async function call(region, method, target, options = {}) {
+        const secret = (process.env.EV_API_KEY ?? '').trim();
+        /** @type {Record<string, string>} */
+        const headers = {
+          authorization: `Bearer ${secret}`,
+          accept: options.accept ?? 'application/json',
+          'user-agent': `email-validation-gitlab-ci/${VERSION} (node ${process.versions.node}; ${process.platform})`,
+        };
+        if (options.body !== undefined) headers['content-type'] = 'text/csv';
+        if (options.key) headers['idempotency-key'] = options.key;
+        for (let attempt = 1; ; attempt++) {
+          /** @type {ApiError} */
+          let error;
+          try {
+            const res = await fetch(ORIGINS[/** @type {'us' | 'eu'} */ (region)] + target, {
+              method,
+              headers,
+              redirect: 'manual',
+              signal: AbortSignal.timeout(CALL_MS),
+              ...(options.body === undefined ? {} : { body: options.body }),
+            });
+            const text = await res.text();
+            if (res.status >= 200 && res.status < 300) return text;
+            error = errorOf(res, text, secret);
+          } catch {
+            error = new ApiError(0, 'no answer');
+          }
+          // an upload with this key is still arriving, or was cut off: it is free again after 30 minutes at most
+          if (error.status === 409 && options.key && error.retryAfter !== null) {
+            await pause(Math.max(5, error.retryAfter));
+            attempt = 0;
+            continue;
+          }
+          const again = error.status === 0 || error.status === 429 || error.status >= 500;
+          if (!again || error.code === 'key_daily_cap' || error.code === 'abuse_throttled' || attempt === TRIES) throw error;
+          await pause(Math.min(60, error.retryAfter ?? 2 ** (attempt - 1)));
+        }
+      }
+
+      /** Reads the code and the request id only, and no text that quotes the key. */
+      function errorOf(/** @type {Response} */ res, /** @type {string} */ text, /** @type {string} */ secret) {
+        let code = 'an answer we cannot read';
+        let request = '';
+        try {
+          const { error } = JSON.parse(text);
+          if (CODES.split(' ').includes(error?.code)) code = error.code;
+          const id = error?.request_id;
+          if (typeof id === 'string' && /^req_[A-Za-z0-9]{8,60}$/.test(id) && !secret.includes(id.slice(4, 12))) {
+            request = `, request id ${id}`;
+          }
+        } catch {
+          // not JSON
+        }
+        const after = res.headers.get('retry-after')?.trim() ?? '';
+        return new ApiError(res.status, code, /^\d{1,6}$/.test(after) ? Number(after) : null, request);
+      }
+
+      /**
+       * @param {string} region
+       * @param {string} method
+       * @param {string} target
+       * @param {{ body?: string, key?: string }} [options]
+       * @returns {Promise<Job>}
+       */
+      async function callJob(region, method, target, options) {
+        let job;
+        try {
+          job = JSON.parse(await call(region, method, target, options));
+        } catch (e) {
+          if (e instanceof SyntaxError) throw new Stop('Our API gave an answer this job cannot read.');
+          throw e;
+        }
+        if (!isListId(job?.id) || typeof job.status !== 'string') {
+          throw new Stop('Our API gave an answer this job cannot read.');
+        }
+        return job;
+      }
+
+      /** Our results have an apostrophe before an address that a spreadsheet would read as a formula. */
+      const ESCAPED = /^'[=+-]/;
+
+      /**
+       * Waits for a started list and keeps its answers, which it returns too.
+       * @param {string} region
+       * @param {Job} job
+       */
+      async function finish(region, job) {
+        const { id } = job;
+        let shown = '';
+        for (let wait = 3; job.status !== 'completed'; wait = Math.min(30, wait * 1.5)) {
+          if (ENDED.includes(job.status)) throw endedStop(job);
+          if (job.status === 'ready' && job.error_code) throw refused(id, String(job.error_code));
+          if (job.status !== shown && /^[a-z_]{1,20}$/.test(job.status)) say(`List ${id}: ${job.status}`);
+          shown = job.status;
+          await pause(wait);
+          job = await callJob(region, 'GET', `/v1/bulk/${id}`);
+        }
+        const text = await call(region, 'GET', `/v1/bulk/${id}/results?filter=all`, { accept: 'text/csv' });
+        const rows = readCsv(text.replace(/^\ufeff/, '').replace(/\r\n?/g, '\n'), ',');
+        const header = rows.shift()?.cells ?? [];
+        const [email, status, reason, action] = ['email', 'ev_status', 'ev_reason', 'ev_action'].map((n) =>
+          header.indexOf(n),
+        );
+        const at = /^[0-9T:.-]{19,29}Z$/.test(job.finished_at ?? '') ? String(job.finished_at) : new Date().toISOString();
+        const quoted = pending?.quoted ?? [];
+        /** @type {Map<string, Answer>} */
+        const got = new Map();
+        for (const { cells } of rows) {
+          const cell = (/** @type {number | undefined} */ i) => cells[i ?? -1] ?? '';
+          const address = addressOf(cell(email));
+          if (address === null || !STATUSES.includes(cell(status)) || !/^[a-z_]{1,40}$/.test(cell(reason))) {
+            throw new Stop(`The results of list ${id} cannot be read. Run the job again.`);
+          }
+          // the apostrophe is ours, unless it was sent. With both sent, the one with it stands first, as in the sorted list
+          let hashed = sha256(address);
+          if (ESCAPED.test(address) && (!quoted.includes(hashed) || got.has(hashed))) hashed = sha256(address.slice(1));
+          got.set(hashed, {
+            status: cell(status),
+            reason: cell(reason),
+            action: ACTIONS.includes(cell(action)) ? cell(action) : null,
+            at,
+            seen: today,
+          });
+        }
+        if (rows.length !== job.total_rows) throw new Stop(`The results of list ${id} are not complete. Run the job again.`);
+        for (const [k, v] of got) answers.set(k, v);
+        pending = null;
+        save();
+        say(
+          `List ${id}: completed, ${count(rows.length, 'address', 'addresses')}, ${count(job.credits_charged, 'credit')} used.`,
+        );
+        return got;
+      }
+
+      /** @param {Job} job */
+      const endedStop = (job) =>
+        new Stop(
+          `List ${job.id} ended without results (${job.status}) and used ${count(job.credits_charged, 'credit')}. ` +
+            'To pay for a new list of the same addresses, clear the runner caches (Build > Pipelines) and run the job again ' +
+            '24 hours after that list was made.',
+        );
+
+      /** @param {string} id @param {string} code */
+      function refused(id, code) {
+        const why =
+          code === 'insufficient_credits'
+            ? 'there are not enough credits'
+            : code === 'key_daily_cap'
+              ? 'it would pass the daily credit cap of the key'
+              : CODES.includes(code)
+                ? code
+                : 'it was refused';
+        return new Stop(`List ${id} was not started: ${why}. It used no credit, and the next run goes on with it.`);
+      }
+
+      /**
+       * Goes on with the list an earlier run left. True: it was started, and its answers are here now.
+       * @param {(list: string) => boolean} same whether the addresses are still the same
+       */
+      async function goOn(same) {
+        if (pending === null) return;
+        const { region, id, list } = pending;
+        /** @type {Job} */
+        let job;
+        try {
+          job = await callJob(region, 'GET', `/v1/bulk/${id}`);
+        } catch (e) {
+          if (!(e instanceof ApiError) || e.status !== 404) throw e;
+          pending = null; // deleted, or made with the key of another account
+          return save();
+        }
+        if (ENDED.includes(job.status)) {
+          if (job.credits_charged !== 0 && same(list)) throw endedStop(job);
+          pending = null;
+          return save();
+        }
+        if (job.status === 'ready' || job.status === 'analyzing') {
+          if (same(list)) return; // `check` starts it
+          // never started, so it cost nothing, and its addresses have changed
+          await call(region, 'DELETE', `/v1/bulk/${id}`).catch(() => {});
+          pending = null;
+          return save();
+        }
+        say(`Going on with list ${id} of an earlier run.`);
+        await finish(region, job);
+      }
+
+      /**
+       * @param {string} region
+       * @param {string[]} addresses different ones, sorted
+       * @param {string} list the hash of the addresses
+       * @param {number} maxCredits
+       */
+      async function check(region, addresses, list, maxCredits) {
+        const body = `email\n${addresses.join('\n')}\n`;
+        /** @type {Job | undefined} */
+        let job;
+        if (pending?.list === list && pending.region === region) {
+          job = await callJob(region, 'GET', `/v1/bulk/${pending.id}`);
+        }
+        for (let n = 1; !job; n++) {
+          const made = await callJob(region, 'POST', '/v1/bulk?column=email&has_header=true&start=false', {
+            body,
+            key: `gitlab-${region}-${list}-${n}`,
+          });
+          if (!ENDED.includes(made.status)) job = made;
+          else if (made.credits_charged !== 0 || n === 5) throw endedStop(made);
+        }
+        const { id } = job;
+        pending = { region, list, id, quoted: addresses.filter((a) => ESCAPED.test(a)).map(sha256) };
+        save(); // before the start, the first moment that can cost anything
+        while (job.status === 'analyzing') {
+          await pause(2);
+          job = await callJob(region, 'GET', `/v1/bulk/${id}`);
+        }
+        if (job.status === 'ready') {
+          const cost = job.unique_emails;
+          if (typeof cost !== 'number' || cost > maxCredits) {
+            throw new Stop(`List ${id} can cost more than max-credits allows. It was not started and used no credit.`);
+          }
+          say(`Starting list ${id}: ${count(cost, 'credit')} at most.`);
+          try {
+            job = await callJob(region, 'POST', `/v1/bulk/${id}/start`);
+          } catch (e) {
+            if (!(e instanceof ApiError)) throw e;
+            // a conflict: its state has changed, read it again. abuse_throttled with a time: our service starts it by itself
+            if (e.status === 409 || (e.code === 'abuse_throttled' && e.retryAfter !== null)) {
+              await pause(3);
+              job = await callJob(region, 'GET', `/v1/bulk/${id}`);
+            } else if (e.status >= 400 && e.status < 500) throw refused(id, e.code);
+            else throw e;
+          }
+        }
+        const got = await finish(region, job);
+        if (addresses.some((a) => !got.has(sha256(a)))) {
+          throw new Stop(`The results of list ${id} do not hold every address. Run the job again.`);
+        }
+      }
+
+      // ---------------------------------------------------------------- the run
+
+      /** @param {string} text */
+      const xml = (text) =>
+        text
+          // biome-ignore lint/suspicious/noControlCharactersInRegex: XML has no place for them
+          .replace(/[\u0000-\u001f\u007f\ufffe\uffff]/g, ' ')
+          .replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c] ?? c);
+      /** A cell of results.csv: text, by the rule of our API's result files. */
+      const csvCell = (/** @type {string | number} */ v) => {
+        const cell = `${v}`
+          .replace(/^(?= *[=+\-@\t\r\uff1d\uff0b\uff0d\uff20])/, "'")
+          .replace(/([,;\t\r\n][ "]*)(?=[=+\-@\t\r\uff1d\uff0b\uff0d\uff20])/g, "$1'");
+        return /[",;'\t\r\n]/.test(cell) ? `"${cell.replaceAll('"', '""')}"` : cell;
+      };
+
+      /**
+       * @param {Place} place
+       * @param {string} notChecked why an address without an answer has none
+       * @param {{ failOn: string[], stopOnRemove: boolean }} rules
+       * @returns {{ result: 'pass' | 'fail' | 'skip', note: string, answer?: Answer }}
+       */
+      function judge(place, notChecked, rules) {
+        if (place.address === null) return { result: 'fail', note: 'not an email address' };
+        if (neverSent(place.address)) return { result: 'pass', note: 'test or reserved domain, not sent' };
+        const answer = answers.get(sha256(place.address));
+        if (!answer) return { result: 'skip', note: notChecked };
+        if (isOld(answer)) return { result: 'skip', note: `${notChecked}, and the last answer is older than 24 hours` };
+        const note = `${answer.status} (${answer.reason}), action ${answer.action ?? 'not given'}, checked at ${answer.at}`;
+        if (answer.status === 'unknown') return { result: 'skip', note: `no clear answer: ${note}`, answer };
+        const stop = rules.failOn.includes(answer.status) || (rules.stopOnRemove && answer.action === 'remove');
+        return { result: stop ? 'fail' : 'pass', note, answer };
+      }
+
+      /**
+       * @param {Place[]} places
+       * @param {string} notChecked
+       * @param {string} problem why the run stopped, or ''
+       * @param {{ failOn: string[], stopOnRemove: boolean }} rules
+       */
+      function report(places, notChecked, problem, rules) {
+        const judged = places.map((p) => ({ p, ...judge(p, notChecked, rules) }));
+        const failed = judged.filter((j) => j.result === 'fail');
+        const skipped = judged.filter((j) => j.result === 'skip');
+        for (const j of failed.slice(0, MAX_LOG_LINES)) say(`FAILED  ${j.p.file}, ${j.p.name}: ${j.note}`);
+        if (failed.length > MAX_LOG_LINES) say(`and ${count(failed.length - MAX_LOG_LINES)} more, in the test report.`);
+        const cases = judged.map(({ p, result, note }) => {
+          const text = xml(note);
+          const inside =
+            result === 'fail'
+              ? `<failure message="${text}">${text}</failure>`
+              : result === 'skip'
+                ? `<skipped message="${text}">${text}</skipped>`
+                : '';
+          return `<testcase classname="${xml(p.file)}" name="${xml(p.name)}" file="${xml(p.file)}" time="0">${inside}</testcase>`;
+        });
+        const text = xml(problem);
+        cases.push(
+          `<testcase classname="email fixture check" name="ends without an error" time="0">${problem ? `<error message="${text}">${text}</error>` : ''}</testcase>`,
+        );
+        writeFileSync(
+          `${DIR}/junit.xml`,
+          `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites><testsuite name="Email fixtures" tests="${cases.length}">\n${cases.join('\n')}\n</testsuite></testsuites>\n`,
+        );
+        const lines = judged.map(({ p, result, note, answer: a }) =>
+          [p.file, p.line, p.column, result, a?.status ?? '', a?.reason ?? '', a?.action ?? '', a?.at ?? '', a ? '' : note]
+            .map(csvCell)
+            .join(','),
+        );
+        writeFileSync(
+          `${DIR}/results.csv`,
+          `file,line,column,result,ev_status,ev_reason,ev_action,ev_checked_at,note\n${lines.map((l) => `${l}\n`).join('')}`,
+        );
+        say(
+          `${count(judged.length - failed.length - skipped.length)} fine, ${count(failed.length)} failed, ${count(skipped.length)} without a clear answer.`,
+        );
+        return failed.length > 0;
+      }
+
+      /**
+       * The region an input names. Not set is `us`; `us` and `eu` count in any case, with spaces around. Null for any other
+       * value, a blank one too: then nothing is sent.
+       * @param {unknown} [value]
+       * @returns {'us' | 'eu' | null}
+       */
+      function evRegion(value) {
+        if (value === undefined) return 'us';
+        const named = typeof value === 'string' ? value.trim().toLowerCase() : '';
+        return named === 'us' || named === 'eu' ? named : null;
+      }
+
+      /** @param {string[]} args */
+      function readOptions(args) {
+        /** @type {Record<string, string>} */
+        const given = {};
+        for (const arg of args) {
+          // a bare --region is a blank one, and a wrong spelling is refused: neither may end in the US without a word
+          const [, name = '', value = ''] = /^--([a-z-]+)(?:=([\s\S]*))?$/.exec(arg) ?? [];
+          if (!['region', 'max-credits', 'fail-on', 'stop-on-remove'].includes(name)) {
+            throw new Stop('The script was given an option it does not know. Nothing was sent.');
+          }
+          // of two, the last would win without a word
+          if (name === 'region' && 'region' in given) {
+            throw new Stop('--region is given more than once. Nothing was sent: write it once, --region=us or --region=eu.');
+          }
+          given[name] = value;
+        }
+        const region = evRegion(given.region);
+        const maxCredits = given['max-credits'] ?? '';
+        const failOn = names(given['fail-on'] ?? '');
+        const stop = given['stop-on-remove'];
+        if (region === null) throw new Stop('region is us or eu: --region=us or --region=eu. Nothing was sent.');
+        if (!/^\d{1,9}$/.test(maxCredits)) throw new Stop('max-credits takes a whole number.');
+        if (stop !== 'true' && stop !== 'false') throw new Stop('stop-on-remove is true or false.');
+        if (failOn.length === 0 || failOn.some((s) => !['invalid', 'disposable', 'catch_all'].includes(s))) {
+          throw new Stop('fail-on takes invalid, disposable and catch_all.');
+        }
+        return { region, maxCredits: Number(maxCredits), failOn, stopOnRemove: stop === 'true' };
+      }
+
+      async function main() {
+        for (const old of ['junit.xml', 'results.csv']) rmSync(`${DIR}/${old}`, { force: true });
+        const options = readOptions(process.argv.slice(2));
+        const { region, maxCredits } = options;
+        const places = findPlaces(names(process.env.EV_FILES ?? ''), names(process.env.EV_COLUMN ?? ''));
+        load();
+        const real = [...new Set(places.flatMap((p) => (p.address && !neverSent(p.address) ? [p.address] : [])))].sort();
+        for (const a of real) {
+          const answer = answers.get(sha256(a));
+          if (answer) answer.seen = today;
+        }
+        const hasOld = (/** @type {string} */ address) => {
+          const answer = answers.get(sha256(address));
+          return answer !== undefined && isOld(answer);
+        };
+        /** What has no answer yet, no clear one, or an old one. */
+        const open = () => real.filter((a) => hasOld(a) || (answers.get(sha256(a))?.status ?? 'unknown') === 'unknown');
+        /** What this run asks: all of these, or without those that have an old answer where max-credits does not cover all. */
+        const wanted = () => {
+          const all = open();
+          return maxCredits > 0 && all.length > maxCredits ? all.filter((a) => !hasOld(a)) : all;
+        };
+        const listOf = (/** @type {string[]} */ addresses) => sha256(addresses.join('\n'));
+        const files = new Set(places.map((p) => p.file)).size;
+        say(
+          `${count(places.length, 'address', 'addresses')} in ${count(files, 'file')}: ` +
+            `${count(places.filter((p) => p.address && neverSent(p.address)).length)} on test or reserved domains (never sent), ` +
+            `${count(places.filter((p) => p.address === null).length)} not an email address, ${count(real.length, 'different real one')}.`,
+        );
+        const key = (process.env.EV_API_KEY ?? '').trim();
+        let notChecked = 'not checked';
+        let problem = '';
+        try {
+          if (/[^\x21-\x7e]/.test(key)) throw new Stop('The CI/CD variable EV_API_KEY is not a key of ours.');
+          if (key) await goOn((list) => list === listOf(wanted()));
+          const all = open();
+          if (all.length > 0) {
+            const old = all.filter(hasOld).length;
+            say(
+              `${count(real.length - all.length)} have an answer from earlier. Checking the other ${count(all.length)} can cost ${count(all.length, 'credit')} at most.`,
+            );
+            if (old > 0)
+              say(`${count(old)} of them had an answer that counts for 24 hours only (full mailbox or catch-all).`);
+            const todo = wanted();
+            if (maxCredits === 0) {
+              notChecked = 'not checked: max-credits is 0';
+              say(`Nothing was sent. To check them, set max-credits to ${all.length} or more.`);
+            } else if (!key) {
+              notChecked = 'not checked: no API key';
+              say('Nothing was sent: this pipeline has no CI/CD variable EV_API_KEY (one from a fork gets none).');
+            } else if (todo.length > maxCredits) {
+              throw new Stop(`That is more than max-credits (${count(maxCredits)}). Nothing was sent.`);
+            } else {
+              if (todo.length < all.length) {
+                notChecked = 'not checked: max-credits does not cover it';
+                say(`That is more than max-credits (${count(maxCredits)}), so those ${count(old)} are skipped.`);
+              }
+              if (todo.length > 0) {
+                say(`They are checked in the ${region.toUpperCase()} (region: ${region}).`);
+                await check(region, todo, listOf(todo), maxCredits);
+              }
+            }
+          }
+        } catch (e) {
+          problem =
+            e instanceof Stop
+              ? e.message
+              : e instanceof ApiError
+                ? `Our API answered: ${e.message}.${e.status === 401 || e.status === 403 ? ' The key needs the permission Bulk lists.' : ''} Run the job again later: nothing is paid twice.`
+                : `The job broke off (${e instanceof Error ? e.name : 'error'}).`;
+          notChecked = 'not checked: the run stopped';
+        }
+        save();
+        const failed = report(places, notChecked, problem, options);
+        if (problem) say(`STOPPED  ${problem}`);
+        return failed || problem ? 1 : 0;
+      }
+
+      for (const signal of ['SIGTERM', 'SIGINT']) {
+        process.on(signal, () => {
+          say('Stopped. A list that was started goes on, and the next run reads its results.');
+          process.exit(1);
+        });
+      }
+      try {
+        process.exitCode = await main();
+      } catch (e) {
+        say(`STOPPED  ${e instanceof Stop ? e.message : `The job broke off (${e instanceof Error ? e.name : 'error'}).`}`);
+        process.exitCode = 1;
+      }
+      EV_SCRIPT_END
+    - node .email-validation/fixture-check.mjs --region=$[[ inputs.region ]] --max-credits=$[[ inputs.max-credits ]] --fail-on=$[[ inputs.fail-on ]] --stop-on-remove=$[[ inputs.stop-on-remove ]]
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths: [.email-validation/results.csv]
+    reports:
+      junit: .email-validation/junit.xml

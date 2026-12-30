@@ -1,0 +1,165 @@
+# email-validation.org for GitLab CI/CD, version 1.0.4 (MIT). Guide: https://email-validation.org/docs/guides/gitlab-ci/
+#
+# Tests the rule your signup code applies to an email address: your command decides about our free test addresses, and
+# every decision that differs from your rules file is a failed test, by field and rule. No real address is used, no credit
+# is spent, and no email is sent by this job.
+spec:
+  inputs:
+    command:
+      description: The command that reads "field, tab, address" lines and prints "field, tab, address, tab, decision".
+    rules-file:
+      default: email-signup-rules.txt
+      description: Your rules, one on a line, as field, rule and decision.
+    stage:
+      default: test
+      description: The stage of the job.
+    job-name:
+      default: email-signup-test
+      regex: ^[A-Za-z0-9][A-Za-z0-9_-]*$
+      description: The name of the job. Give the job of this name an image and a before_script in your own file.
+---
+"$[[ inputs.job-name ]]":
+  stage: $[[ inputs.stage ]]
+  variables:
+    EV_RULES_FILE: $[[ inputs.rules-file ]]
+  script:
+    - cd "$CI_PROJECT_DIR"
+    - mkdir -p .email-validation
+    - |
+      cat > .email-validation/command.sh <<'EV_COMMAND_END'
+      $[[ inputs.command ]]
+      EV_COMMAND_END
+    - |
+      cat > .email-validation/signup-test.awk <<'EV_AWK_END'
+      # Two jobs, by `mode`:
+      #   cases   reads the rules and prints one line for each test: field, tab, test address
+      #   report  reads the rules and the answers of your command, prints what is wrong and writes the JUnit report
+      # Plain POSIX awk, so that it runs in the image your own code needs. The test addresses are free and receive no mail.
+
+      # For the log: what a file or your command wrote cannot move the cursor, or fold the log.
+      function plain(text) {
+        gsub(/[^ -~]/, "?", text)
+        return text
+      }
+
+      function bad(text) {
+        print "Rules file, line " FNR ": " plain(text) > "/dev/stderr"
+        failed = 1
+      }
+
+      # Only printable characters, and none that XML gives a meaning.
+      function xml(text) {
+        gsub(/[^ -~]/, "?", text)
+        gsub(/&/, "\\&amp;", text)
+        gsub(/</, "\\&lt;", text)
+        gsub(/>/, "\\&gt;", text)
+        gsub(/"/, "\\&quot;", text)
+        return text
+      }
+
+      function result(field, name, tag, text) {
+        tests++
+        out = out "<testcase classname=\"" xml(field) "\" name=\"" xml(name) "\" file=\"" xml(rules) "\" time=\"0\">"
+        if (tag != "") {
+          wrong++
+          print "FAILED  " field "  " name ": " plain(text)
+          out = out "<" tag " message=\"" xml(text) "\">" xml(text) "</" tag ">"
+        }
+        out = out "</testcase>\n"
+      }
+
+      BEGIN {
+        domain = "sandbox.email-validation.org"
+        known = split( \
+          "accepted:valid:send alias:valid:send normalized:valid:send low_engagement:valid:send_with_caution " \
+          "high_engagement:valid:send trusted_catch_all:valid:send ai_agent:valid:send_with_caution " \
+          "role_account:valid:send_with_caution abuse_linked:valid:remove suppressed:valid:remove " \
+          "trap_pattern:valid:remove spamtrap:valid:remove complainer:valid:remove no_mailbox:invalid:remove " \
+          "no_inbound_mail:invalid:remove invalid_syntax:invalid:remove likely_typo:invalid:remove " \
+          "no_dns:invalid:remove mailbox_full:invalid:remove unroutable:invalid:remove " \
+          "unspecified:invalid:remove " \
+          "catch_all:catch_all:send_with_caution role_catch_all:catch_all:send_with_caution " \
+          "forwarding_domain:catch_all:send_with_caution disposable:disposable:remove " \
+          "server_unavailable:unknown:retry_later temporary_error:unknown:retry_later " \
+          "greylisted:unknown:retry_later anti_spam_block:unknown:retry_later timeout:unknown:retry_later " \
+          "internal_error:unknown:retry_later", list, " ")
+        for (i = 1; i <= known; i++) {
+          split(list[i], part, ":")
+          reason[i] = part[1]
+          status[part[1]] = part[2]
+          action[part[1]] = part[3]
+          names[part[1]] = 1
+          names[part[3]] = 1
+        }
+      }
+
+      { sub(/\r$/, "") }
+
+      part_of_run == "rules" {
+        if (FNR == 1) sub(/^\357\273\277/, "")
+        sub(/#.*/, "")
+        if (NF == 0) next
+        if (NF != 3) { bad("write a field, a rule and a decision, with spaces between them."); next }
+        if ($1 !~ /^[A-Za-z0-9_.-]+$/) { bad("a field is written with letters, digits, dots, dashes and underscores."); next }
+        if (!($2 in names)) { bad("\"" $2 "\" is not a reason or an action of ours."); next }
+        if (($1, $2) in want) { bad("\"" $1 " " $2 "\" is there twice."); next }
+        want[$1, $2] = $3
+        where[$1, $2] = FNR
+        if (!($1 in seen)) { seen[$1] = 1; field[++fields] = $1 }
+        next
+      }
+
+      # An answer: field, address, decision. Every other line of your command's output is left alone.
+      part_of_run == "answers" && NF == 3 {
+        if (($1, $2) in got && got[$1, $2] != $3) twice[$1, $2] = 1
+        got[$1, $2] = $3
+      }
+
+      END {
+        if (failed) exit 1
+        for (f = 1; f <= fields; f++) for (i = 1; i <= known; i++) {
+          name = field[f]
+          r = reason[i]
+          rule = (name, r) in want ? r : action[r] # a rule for the reason wins over one for its action
+          if (!((name, rule) in want)) continue
+          cases++
+          address = r "@" domain
+          if (mode == "cases") { print name "\t" address; continue }
+          expected = want[name, rule]
+          about = " (" address " is " status[r] ", action " action[r] "; rule \"" name " " rule " " expected "\", line " where[name, rule] ")"
+          if (!((name, address) in got)) result(name, r, "error", "no answer from your command" about)
+          else if ((name, address) in twice) result(name, r, "error", "two different answers from your command" about)
+          else if (got[name, address] != expected) result(name, r, "failure", "expected " expected ", got " substr(got[name, address], 1, 60) about)
+          else result(name, r, "", "")
+        }
+        if (!cases) { print "The rules file holds no rule." > "/dev/stderr"; exit 1 }
+        if (mode == "cases") exit 0
+        result("command", "ends without an error", code == 0 ? "" : "error", "your command ended with exit code " code)
+        print "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites><testsuite name=\"Email signup rules\" tests=\"" tests "\">\n" out "</testsuite></testsuites>" > junit
+        print cases " test addresses, " wrong + 0 " wrong. Every one is free."
+        if (wrong) exit 1
+      }
+      EV_AWK_END
+    - |
+      cat > .email-validation/signup-test.sh <<'EV_SCRIPT_END'
+      # Gives your command every test address your rules name, and compares its decisions with the rules.
+      set -eu
+      dir=.email-validation
+      rules=$1
+      if [ ! -f "$rules" ]; then
+        echo "There is no rules file at $rules. Set the input rules-file, or add the file." >&2
+        exit 1
+      fi
+      rm -f "$dir/junit.xml" "$dir/answers.txt"
+      LC_ALL=C awk -v mode=cases -f "$dir/signup-test.awk" part_of_run=rules "$rules" > "$dir/cases.txt"
+      code=0
+      sh -e "$dir/command.sh" < "$dir/cases.txt" > "$dir/answers.txt" || code=$?
+      LC_ALL=C awk -v mode=report -v code="$code" -v rules="$rules" -v junit="$dir/junit.xml" -f "$dir/signup-test.awk" \
+        part_of_run=rules "$rules" part_of_run=answers "$dir/answers.txt"
+      EV_SCRIPT_END
+    - sh .email-validation/signup-test.sh "$EV_RULES_FILE"
+  artifacts:
+    when: always
+    expire_in: 1 week
+    reports:
+      junit: .email-validation/junit.xml

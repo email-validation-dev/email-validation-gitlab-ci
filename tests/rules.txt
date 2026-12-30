@@ -1,0 +1,2 @@
+email  accepted  allow
+email  spamtrap  block
